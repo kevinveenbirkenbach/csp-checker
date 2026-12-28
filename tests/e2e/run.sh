@@ -38,7 +38,7 @@ NETWORK="${PROJECT}_default"
 
 # small wait loop for nginx readiness (curl -k so the same loop covers http + https-selfsigned)
 log "Wait for nginx services"
-for svc_pair in "web-ok:http" "web-bad:http" "web-404-by-design:http" "web-401-by-design:http" "web-304-revalidated:http" "web-204-bodyless:http" "web-200-download:http" "web-redirect-to-bad:http" "web-http-only:http" "web-tls-selfsigned:https" "web-redirecting:http" "web-redirect-away:http" "web-slow:http"; do
+for svc_pair in "web-ok:http" "web-bad:http" "web-spoofing:http" "web-404-by-design:http" "web-401-by-design:http" "web-304-revalidated:http" "web-204-bodyless:http" "web-200-download:http" "web-redirect-to-bad:http" "web-http-only:http" "web-tls-selfsigned:https" "web-redirecting:http" "web-redirect-away:http" "web-slow:http"; do
   svc="${svc_pair%:*}"
   proto="${svc_pair#*:}"
   for i in {1..30}; do
@@ -102,6 +102,44 @@ if [[ "${DOM_COUNT}" -gt 1 ]]; then
   echo "Expected <= 1 '[CSP DOM]' entry in --short mode, got ${DOM_COUNT}"
   exit 1
 fi
+
+log "Test 3b: a page cannot write lines of its own into the report"
+for concurrency in 1 2; do
+  set +e
+  OUT_SPOOFED="$(docker run --rm --network "${NETWORK}" "${IMAGE}" --concurrency "${concurrency}" -- "http://web-spoofing/" 2>&1)"
+  RC_SPOOFED=$?
+  set -e
+  echo "${OUT_SPOOFED}" | cat -v
+  if [[ "${RC_SPOOFED}" -ne 1 ]]; then
+    echo "Expected exit code 1 for web-spoofing with --concurrency ${concurrency}, got ${RC_SPOOFED}"
+    exit 1
+  fi
+  if [[ "$(wc -l <<<"${OUT_SPOOFED}")" -ne 10 || "${OUT_SPOOFED}" == *[$'\r\033']* || "${OUT_SPOOFED}" == *$'\xe2\x80\xae'* ]]; then
+    echo "Expected the ten lines of the checker without a control character from the page"
+    exit 1
+  fi
+  if [[ "${OUT_SPOOFED}" == *"[NETWORK]"* || "${OUT_SPOOFED}" == *"##["* ]]; then
+    echo "Expected no network block and no command, the page only claims them"
+    exit 1
+  fi
+done
+
+log "Test 3c: a page that breaks the list of violations does not end the run"
+for broken in number refusing endless; do
+  set +e
+  OUT_BROKEN="$(docker run --rm --network "${NETWORK}" "${IMAGE}" --timeout 5000 -- "http://web-spoofing/${broken}.html" "http://web-ok/" 2>&1)"
+  RC_BROKEN=$?
+  set -e
+  echo "${OUT_BROKEN}"
+  if [[ "${RC_BROKEN}" -ne 1 || "${OUT_BROKEN}" != *"web-spoofing: ❌ "* ]]; then
+    echo "Expected ${broken}.html to count as the one error, got ${RC_BROKEN}"
+    exit 1
+  fi
+  if [[ "${OUT_BROKEN}" != *"web-ok: ✅ No CSP or network blocks detected."* ]]; then
+    echo "Expected web-ok to be checked after ${broken}.html"
+    exit 1
+  fi
+done
 
 log "Test 4: http-only service must not hang (regression test)"
 # URL-only mode: we always pass the exact URL; ensure it finishes quickly and exits 0.

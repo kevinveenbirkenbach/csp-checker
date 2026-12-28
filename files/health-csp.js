@@ -72,6 +72,18 @@ function bareHost(host) {
   return domainToASCII(h) || h;
 }
 
+/**
+ * @param {string} text line that can hold what a page wrote
+ * @returns {string} the line with each control character spelled out, such as \u000a, and
+ *   each "#[", which begins a command in the log of a GitHub job
+ */
+function printable(text) {
+  return String(text).replace(
+    /[\p{Cc}\p{Cf}\u2028\u2029]|#(?=\[)/gu,
+    char => `\\u${char.codePointAt(0).toString(16).padStart(4, '0')}`,
+  );
+}
+
 function parseArgs(argv) {
   const args = argv.slice(2); // skip node + script
   const result = {
@@ -289,7 +301,7 @@ async function createInstrumentedPage(context, ignoreDomainsList) {
     }
   });
 
-  await page.setUserAgent('CSP-CheckerBot (https://github.com/kevinveenbirkenbach/csp-checker)');
+  await page.setUserAgent({ userAgent: 'CSP-CheckerBot (https://github.com/kevinveenbirkenbach/csp-checker)' });
 
   const blockedResources = [];
 
@@ -372,11 +384,24 @@ async function createInstrumentedPage(context, ignoreDomainsList) {
   return { page, blockedResources, client, awaitDocumentStatus, documentUrl: () => documentUrl };
 }
 
+/**
+ * @param {Promise} work what a page can keep from ending
+ * @param {number} ms longest wait
+ * @returns {Promise} the result of the work, or an error when it takes longer
+ */
+function bounded(work, ms) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`no answer within ${ms} ms`)), ms);
+  });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
 // Retry page.evaluate on "Execution context was destroyed" thrown by mid-navigation races.
 async function safeEvaluate(page, fn, { retries = 3, settleMs = 750 } = {}) {
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     try {
-      return await page.evaluate(fn);
+      return await bounded(page.evaluate(fn), timeoutMs);
     } catch (err) {
       const msg = String((err && err.message) || err);
       const isContextDestroyed = msg.includes('Execution context was destroyed')
@@ -389,6 +414,19 @@ async function safeEvaluate(page, fn, { retries = 3, settleMs = 750 } = {}) {
     }
   }
   return undefined;
+}
+
+/**
+ * @param {import('puppeteer').Page} page page that fills the list itself
+ * @returns {Promise<object[]>} its entries as violations of the page, each value as text
+ */
+async function claimedViolations(page) {
+  const claimed = await safeEvaluate(page, () => window.__cspViolations || []);
+  return [claimed].flat().map(violation => {
+    const facts = Object.entries(typeof violation === 'object' ? { ...violation } : {})
+      .map(([name, value]) => [name, typeof value === 'string' ? value : JSON.stringify(value)]);
+    return { ...Object.fromEntries(facts), type: 'csp-dom' };
+  });
 }
 
 function acceptsStatus(url, status) {
@@ -486,10 +524,12 @@ async function checkUrl(browser, url, report) {
   }
   report.releaseMs = PAGE_RELEASE_WAIT_MS;
 
-  const inPageViolations = await safeEvaluate(page, () => window.__cspViolations || []);
-  inPageViolations.forEach(v => {
-    blockedResources.push(Object.assign({ type: 'csp-dom' }, v));
-  });
+  try {
+    blockedResources.push(...await claimedViolations(page));
+  } catch (err) {
+    say('error', `${parsed.host}: ❌ Unable to read the violations of ${url} (${err.message})`);
+    return true;
+  }
 
   const redirectChain = response.request().redirectChain();
   if (redirectChain.length > 0) {
@@ -532,9 +572,8 @@ async function checkUrl(browser, url, report) {
 
 (async () => {
   const browser = await puppeteer.launch({
-    headless: 'new',
-    // Chromium 113+ Chrome Root Store ignores host NSS DB; bypass cert validation (both names = Puppeteer v20/v21 compat).
-    ignoreHTTPSErrors: true,
+    headless: true,
+    // Chromium 113+ Chrome Root Store ignores host NSS DB; bypass cert validation.
     acceptInsecureCerts: true,
     args: [
       '--no-sandbox',
@@ -568,8 +607,8 @@ async function checkUrl(browser, url, report) {
       nextIndex += 1;
       const lines = [];
       const say = concurrency === 1
-        ? (method, text) => console[method](text)
-        : (method, text) => lines.push(`${text}\n`);
+        ? (method, text) => console[method](printable(text))
+        : (method, text) => lines.push(`${printable(text)}\n`);
       const report = { say, context: null, releaseMs: PAGE_CLOSE_WAIT_MS };
       let failed = false;
       let fatal = null;
@@ -592,6 +631,6 @@ async function checkUrl(browser, url, report) {
   process.exit(errorCount);
 })().catch(err => {
   // Last-resort guard
-  console.error(`Fatal: ${err && err.message ? err.message : String(err)}`);
+  console.error(printable(`Fatal: ${err && err.message ? err.message : String(err)}`));
   process.exit(2);
 });
