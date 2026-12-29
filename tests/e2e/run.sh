@@ -125,7 +125,12 @@ for concurrency in 1 2; do
 done
 
 log "Test 3c: a page that breaks the list of violations does not end the run"
-for broken in number refusing endless; do
+for expectation in \
+  "number=[CSP DOM] Blocked URI: undefined" \
+  "refusing=refusing.html (written by the page)" \
+  "endless=endless.html (no answer within 5000 ms)"; do
+  broken="${expectation%%=*}"
+  report="${expectation#*=}"
   set +e
   OUT_BROKEN="$(docker run --rm --network "${NETWORK}" "${IMAGE}" --timeout 5000 -- "http://web-spoofing/${broken}.html" "http://web-ok/" 2>&1)"
   RC_BROKEN=$?
@@ -133,6 +138,10 @@ for broken in number refusing endless; do
   echo "${OUT_BROKEN}"
   if [[ "${RC_BROKEN}" -ne 1 || "${OUT_BROKEN}" != *"web-spoofing: ❌ "* ]]; then
     echo "Expected ${broken}.html to count as the one error, got ${RC_BROKEN}"
+    exit 1
+  fi
+  if [[ "${OUT_BROKEN}" != *"${report}"* ]]; then
+    echo "Expected ${broken}.html to be reported as '${report}'"
     exit 1
   fi
   if [[ "${OUT_BROKEN}" != *"web-ok: ✅ No CSP or network blocks detected."* ]]; then
