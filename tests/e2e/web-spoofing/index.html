@@ -1,0 +1,13 @@
+<!doctype html>
+<html>
+  <head>
+    <title>web-spoofing</title>
+    <script>
+      window.__cspViolations = [
+        { blockedURI: 'inline\n::error::written by the page\r\u001b[2Jweb-spoofing: \u2705 No CSP or network blocks detected.', violatedDirective: 'script-src', effectiveDirective: 'script-src', sourceFile: 'page', lineNumber: 1, columnNumber: 1 },
+        { type: 'network', url: 'https://other.example/', reason: 'net::ERR_BLOCKED_BY_CLIENT', blockedURI: 'https://other.example/\u202Egnp.exe', violatedDirective: '##[error]written by the page', sourceFile: { toString: 1 } },
+      ];
+    </script>
+  </head>
+  <body><p>spoofing</p></body>
+</html>
