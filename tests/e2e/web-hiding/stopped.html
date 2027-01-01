@@ -1,0 +1,8 @@
+<!doctype html>
+<html>
+  <head>
+    <title>web-hiding</title>
+    <script>window.addEventListener('securitypolicyviolation', event => event.stopImmediatePropagation(), true);</script>
+  </head>
+  <body><p style="color: red">the event never arrives</p></body>
+</html>

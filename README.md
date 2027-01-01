@@ -16,6 +16,7 @@
 - ❌ **CSP violations**
   - via Chrome DevTools Protocol (CDP)
   - via DOM `securitypolicyviolation` events
+  - of the page and of its frames from the same site; a frame of another site is a page of its own, pass its URL to check it
 - ❌ **Blocked network requests**
   - e.g. ORB / blocked-by-client
 - ✅ **Reachability of the given URL**
@@ -175,7 +176,7 @@ The report keeps the input order: a URL's lines are printed together as soon as 
 | Code | Meaning                                             |
 | ---: | --------------------------------------------------- |
 |  `0` | No CSP or network violations detected               |
-| `>0` | One or more URLs had violations or were unreachable |
+| `>0` | One or more URLs had violations or were unreachable; the number of them, 255 at most |
 |  `2` | Fatal/internal error                                |
 
 This makes the image suitable for CI pipelines:

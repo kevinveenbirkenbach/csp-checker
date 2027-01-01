@@ -7,7 +7,7 @@
 // - Navigates exactly to the given URL
 // - Treats 2xx as healthy; every other status must be declared via --accept-status
 // - Follows redirect chains and judges the document they land on
-// - Collects CSP violations via CDP + DOM events
+// - Collects CSP violations via CDP + DOM events, those of same-site frames included
 // - Collects "blocked" network failures (e.g., ORB) unless ignored via --ignore-network-blocks-from
 //
 // Usage examples:
@@ -29,6 +29,16 @@ const DOCUMENT_STATUS_WAIT_MS = 2000;
 const PAGE_CLOSE_WAIT_MS = 500;
 const PAGE_RELEASE_WAIT_MS = 30000;
 const BROWSER_CLOSE_WAIT_MS = 5000;
+const MOST_RESOURCES_PRINTED = 200;
+const MOST_CHARACTERS_PER_LINE = 2000;
+const HIGHEST_EXIT_CODE = 255;
+const BLOCKED_WITHOUT_URL = new Map([
+  ['kInlineViolation', 'inline'],
+  ['kEvalViolation', 'eval'],
+  ['kWasmEvalViolation', 'wasm-eval'],
+  ['kTrustedTypesSinkViolation', 'trusted-types-sink'],
+  ['kTrustedTypesPolicyViolation', 'trusted-types-policy'],
+]);
 
 /**
  * Close a browser context or the browser without waiting forever.
@@ -75,10 +85,12 @@ function bareHost(host) {
 /**
  * @param {string} text line that can hold what a page wrote
  * @returns {string} the line with each control character spelled out, such as \u000a, and
- *   each "#[", which begins a command in the log of a GitHub job
+ *   each "#[", which begins a command in the log of a GitHub job; a longer line is cut
  */
 function printable(text) {
-  return String(text).replace(
+  const line = String(text);
+  const cut = line.length > MOST_CHARACTERS_PER_LINE;
+  return `${line.slice(0, MOST_CHARACTERS_PER_LINE)}${cut ? ` (cut, ${line.length} characters)` : ''}`.replace(
     /[\p{Cc}\p{Cf}\u2028\u2029]|#(?=\[)/gu,
     char => `\\u${char.codePointAt(0).toString(16).padStart(4, '0')}`,
   );
@@ -305,21 +317,9 @@ async function createInstrumentedPage(context, ignoreDomainsList) {
 
   const blockedResources = [];
 
-  // 1) CDP: Listen for CSP via DevTools Protocol
   const client = await page.target().createCDPSession();
-  await client.send('Security.enable');
 
-  client.on('Security.cspViolationReported', event => {
-    blockedResources.push({
-      type: 'csp-cdp',
-      documentURL: event.documentURL,
-      blockedURL: event.blockedURL || '(inline)',
-      violatedDirective: event.violatedDirective,
-      effectiveDirective: event.effectiveDirective,
-    });
-  });
-
-  // 2) DOM: Listen for CSP violations in-page
+  // 1) DOM: Listen for CSP violations in-page
   await page.evaluateOnNewDocument(() => {
     window.__cspViolations = [];
     document.addEventListener('securitypolicyviolation', e => {
@@ -334,14 +334,15 @@ async function createInstrumentedPage(context, ignoreDomainsList) {
     });
   });
 
-  // 3) Network: the status of a navigation that never commits, and block reasons
+  // 2) Network: the status of a navigation that never commits, and block reasons
   let documentRequestId = null;
   let documentStatus = null;
   const documentStatusWaiters = [];
   await client.send('Network.enable');
+  const { frameTree } = await client.send('Page.getFrameTree');
   let documentUrl = null;
   client.on('Network.requestWillBeSent', event => {
-    if (event.type !== 'Document') return;
+    if (event.type !== 'Document' || event.frameId !== frameTree.frame.id) return;
     documentRequestId = event.requestId;
     documentUrl = event.request.url;
   });
@@ -429,6 +430,29 @@ async function claimedViolations(page) {
   });
 }
 
+/**
+ * @param {import('puppeteer').CDPSession} client session of the page, without Audits enabled so far
+ * @returns {Promise<object[]>} the violations the browser itself has seen in the document and its
+ *   same-site frames, where no script of the page can remove one
+ */
+async function observedViolations(client) {
+  const observed = [];
+  client.on('Audits.issueAdded', ({ issue }) => {
+    const violation = issue.details.contentSecurityPolicyIssueDetails;
+    if (!violation) return;
+    const source = violation.sourceCodeLocation;
+    observed.push({
+      type: 'csp-cdp',
+      blockedURI: violation.blockedURL || BLOCKED_WITHOUT_URL.get(violation.contentSecurityPolicyViolationType) || 'unknown',
+      effectiveDirective: violation.violatedDirective,
+      source: source ? `${source.url}:${source.lineNumber + 1}:${source.columnNumber}` : 'unknown',
+    });
+  });
+  // Exception: Audits.enable hands over what the browser kept since the last navigation before it answers
+  await bounded(client.send('Audits.enable'), timeoutMs);
+  return observed;
+}
+
 function acceptsStatus(url, status) {
   try {
     return Boolean(acceptStatus.get(new URL(url).hostname)?.has(status));
@@ -455,10 +479,10 @@ function leftConfinement(targetHost, finalUrl) {
 /**
  * Navigate to an URL using a fresh instrumented page.
  * Returns:
- *  - { response, page, blockedResources }
+ *  - { response, page, blockedResources, client }
  */
 async function gotoUrl(context, url, opts, ignoreDomainsList) {
-  const { page, blockedResources, awaitDocumentStatus, documentUrl } = await createInstrumentedPage(
+  const { page, blockedResources, client, awaitDocumentStatus, documentUrl } = await createInstrumentedPage(
     context,
     ignoreDomainsList,
   );
@@ -472,7 +496,7 @@ async function gotoUrl(context, url, opts, ignoreDomainsList) {
       throw new Error(`Status ${status}`);
     }
 
-    return { response: res, page, blockedResources };
+    return { response: res, page, blockedResources, client };
   } catch (err) {
     const status = await awaitDocumentStatus(DOCUMENT_STATUS_WAIT_MS);
     if (status === NO_CONTENT) return { documentless: status, finalUrl: documentUrl() };
@@ -494,7 +518,7 @@ async function checkUrl(browser, url, report) {
   const { say } = report;
   const opts = { waitUntil: 'domcontentloaded', timeout: timeoutMs };
 
-  let response, page, blockedResources, documentless, finalUrl;
+  let response, page, blockedResources, client, documentless, finalUrl;
   let parsed;
   try {
     parsed = new URL(url);
@@ -505,7 +529,7 @@ async function checkUrl(browser, url, report) {
 
   try {
     report.context = await browser.createBrowserContext();
-    ({ response, page, blockedResources, documentless, finalUrl } = await gotoUrl(
+    ({ response, page, blockedResources, client, documentless, finalUrl } = await gotoUrl(
       report.context, url, opts, ignoreDomains,
     ));
     const scheme = parsed.protocol.replace(':', '').toUpperCase();
@@ -525,7 +549,13 @@ async function checkUrl(browser, url, report) {
   report.releaseMs = PAGE_RELEASE_WAIT_MS;
 
   try {
-    blockedResources.push(...await claimedViolations(page));
+    const claimed = await claimedViolations(page);
+    const observed = await observedViolations(client);
+    const known = new Set(observed.map(violation => `${violation.effectiveDirective}|${violation.blockedURI}`));
+    blockedResources.push(
+      ...observed,
+      ...claimed.filter(violation => !known.has(`${violation.effectiveDirective}|${violation.blockedURI}`)),
+    );
   } catch (err) {
     say('error', `${parsed.host}: ❌ Unable to read the violations of ${url} (${err.message})`);
     return true;
@@ -548,16 +578,15 @@ async function checkUrl(browser, url, report) {
 
   say('warn', `${parsed.host}: ❌ Blocked resources detected:`);
   const toPrint = shortMode ? filterShort(blockedResources) : blockedResources;
-  toPrint.forEach(res => {
+  toPrint.slice(0, MOST_RESOURCES_PRINTED).forEach(res => {
     switch (res.type) {
       case 'network':
         say('log', `  [NETWORK] ${res.url} (${res.reason})`);
         break;
       case 'csp-cdp':
-        say('log', `  [CSP CDP] Document:   ${res.documentURL}`);
-        say('log', `             Blocked:    ${res.blockedURL}`);
-        say('log', `             Violated:   ${res.violatedDirective}`);
-        say('log', `             Effective:  ${res.effectiveDirective}`);
+        say('log', `  [CSP CDP] Blocked URI: ${res.blockedURI}`);
+        say('log', `            Effective:   ${res.effectiveDirective}`);
+        say('log', `            Source:      ${res.source}`);
         break;
       case 'csp-dom':
         say('log', `  [CSP DOM] Blocked URI: ${res.blockedURI}`);
@@ -567,6 +596,9 @@ async function checkUrl(browser, url, report) {
         break;
     }
   });
+  if (toPrint.length > MOST_RESOURCES_PRINTED) {
+    say('log', `  ... and ${toPrint.length - MOST_RESOURCES_PRINTED} more`);
+  }
   return true;
 }
 
@@ -628,7 +660,7 @@ async function checkUrl(browser, url, report) {
 
   const errorCount = reports.filter(report => report.failed).length;
   await closeBounded(browser, BROWSER_CLOSE_WAIT_MS);
-  process.exit(errorCount);
+  process.exit(Math.min(errorCount, HIGHEST_EXIT_CODE));
 })().catch(err => {
   // Last-resort guard
   console.error(printable(`Fatal: ${err && err.message ? err.message : String(err)}`));
