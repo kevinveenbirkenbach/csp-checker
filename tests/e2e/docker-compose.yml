@@ -72,6 +72,14 @@ services:
       - ./web-spoofing/refusing.html:/usr/share/nginx/html/refusing.html:ro
       - ./web-spoofing/endless.html:/usr/share/nginx/html/endless.html:ro
 
+  web-hiding:
+    image: nginx:alpine
+    container_name: csp-e2e-web-hiding
+    ports: []
+    volumes:
+      - ./web-hiding/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./web-hiding:/usr/share/nginx/html:ro
+
   web-http-only:
     image: nginx:alpine
     container_name: csp-e2e-web-http-only

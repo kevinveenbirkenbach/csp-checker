@@ -14,7 +14,19 @@ cleanup() {
 trap cleanup EXIT
 
 log "Build image"
-docker build --pull -t "${IMAGE}" .
+docker build --pull --build-arg "BUILD_TS=$(date +%s)" -t "${IMAGE}" .
+
+log "Test 0: the image holds the newest system packages and no package manager of Node.js"
+OUTDATED="$(docker run --rm --user 0:0 --entrypoint sh "${IMAGE}" -c 'apk update >&2 && apk version --limit "<"')"
+echo "${OUTDATED}"
+if [[ "${OUTDATED}" == *" < "* ]]; then
+  echo "Expected no system package older than the one the distribution offers"
+  exit 1
+fi
+if ! docker run --rm --entrypoint sh "${IMAGE}" -c '! command -v npm && ! command -v npx'; then
+  echo "Expected neither npm nor npx, the checker starts without them"
+  exit 1
+fi
 
 log "Ensure self-signed cert for TLS fixture exists"
 TLS_CERTS_DIR="tests/e2e/web-tls-selfsigned/certs"
@@ -38,7 +50,7 @@ NETWORK="${PROJECT}_default"
 
 # small wait loop for nginx readiness (curl -k so the same loop covers http + https-selfsigned)
 log "Wait for nginx services"
-for svc_pair in "web-ok:http" "web-bad:http" "web-spoofing:http" "web-404-by-design:http" "web-401-by-design:http" "web-304-revalidated:http" "web-204-bodyless:http" "web-200-download:http" "web-redirect-to-bad:http" "web-http-only:http" "web-tls-selfsigned:https" "web-redirecting:http" "web-redirect-away:http" "web-slow:http"; do
+for svc_pair in "web-ok:http" "web-bad:http" "web-spoofing:http" "web-hiding:http" "web-404-by-design:http" "web-401-by-design:http" "web-304-revalidated:http" "web-204-bodyless:http" "web-200-download:http" "web-redirect-to-bad:http" "web-http-only:http" "web-tls-selfsigned:https" "web-redirecting:http" "web-redirect-away:http" "web-slow:http"; do
   svc="${svc_pair%:*}"
   proto="${svc_pair#*:}"
   for i in {1..30}; do
@@ -149,6 +161,9 @@ for expectation in \
     exit 1
   fi
 done
+
+log "Test 3d: a page cannot talk its way to a healthy verdict"
+bash tests/e2e/verdicts.sh "${IMAGE}" "${NETWORK}"
 
 log "Test 4: http-only service must not hang (regression test)"
 # URL-only mode: we always pass the exact URL; ensure it finishes quickly and exits 0.
