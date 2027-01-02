@@ -51,6 +51,9 @@ if [[ "${#REPORT}" -gt 2000000 ]]; then
   miss "a report of bounded length, got ${#REPORT} characters"
 fi
 
+echo "a page with more violations than the browser keeps says so"
+expect 1 "keeps only the last 1000 issues" --short "http://web-hiding/crowding.html"
+
 echo "as many failures as an exit code has values are still a failure"
 mapfile -t UNREACHABLE < <(printf 'http://127.0.0.1:1/?%s\n' {1..256})
 expect 255 "Unable to reach" --concurrency 32 -- "${UNREACHABLE[@]}"

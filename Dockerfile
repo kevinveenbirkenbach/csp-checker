@@ -4,6 +4,7 @@ FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee8
 # 2. Install Chromium and required system libraries for Puppeteer
 # BUILD_TS is read by no command: a new value voids the layer cache, without it a rebuild keeps old packages
 ARG BUILD_TS
+# hadolint ignore=DL3018
 RUN apk upgrade --no-cache \
  && apk add --no-cache \
       chromium \
@@ -40,7 +41,7 @@ WORKDIR /opt/csp-checker
 COPY --chown=pptruser:pptruser ./files ./
 RUN npm install --omit=dev && npm cache clean --force
 
-USER root
+USER 0:0
 RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 USER ${CHECKER_ID}:${CHECKER_ID}
 

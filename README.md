@@ -16,7 +16,7 @@
 - ❌ **CSP violations**
   - via Chrome DevTools Protocol (CDP)
   - via DOM `securitypolicyviolation` events
-  - of the page and of its frames from the same site; a frame of another site is a page of its own, pass its URL to check it
+  - of the page and of its frames from the same site; a frame that Chromium runs in a process of its own, such as one of another site or one with `Origin-Agent-Cluster`, is a page of its own, pass its URL to check it
 - ❌ **Blocked network requests**
   - e.g. ORB / blocked-by-client
 - ✅ **Reachability of the given URL**

@@ -29,6 +29,8 @@ const DOCUMENT_STATUS_WAIT_MS = 2000;
 const PAGE_CLOSE_WAIT_MS = 500;
 const PAGE_RELEASE_WAIT_MS = 30000;
 const BROWSER_CLOSE_WAIT_MS = 5000;
+// Exception: Chromium drops the oldest issue of a page once it holds this many, without a word
+const MOST_ISSUES_KEPT = 1000;
 const MOST_RESOURCES_PRINTED = 200;
 const MOST_CHARACTERS_PER_LINE = 2000;
 const HIGHEST_EXIT_CODE = 255;
@@ -37,7 +39,7 @@ const BLOCKED_WITHOUT_URL = new Map([
   ['kEvalViolation', 'eval'],
   ['kWasmEvalViolation', 'wasm-eval'],
   ['kTrustedTypesSinkViolation', 'trusted-types-sink'],
-  ['kTrustedTypesPolicyViolation', 'trusted-types-policy'],
+  ['kTrustedTypesPolicyViolation', 'trusted-types-policy']
 ]);
 
 /**
@@ -89,11 +91,12 @@ function bareHost(host) {
  */
 function printable(text) {
   const line = String(text);
-  const cut = line.length > MOST_CHARACTERS_PER_LINE;
-  return `${line.slice(0, MOST_CHARACTERS_PER_LINE)}${cut ? ` (cut, ${line.length} characters)` : ''}`.replace(
+  const spelled = line.slice(0, MOST_CHARACTERS_PER_LINE).replace(
     /[\p{Cc}\p{Cf}\u2028\u2029]|#(?=\[)/gu,
     char => `\\u${char.codePointAt(0).toString(16).padStart(4, '0')}`,
   );
+  const cut = Math.max(line.length, spelled.length) > MOST_CHARACTERS_PER_LINE;
+  return `${spelled.slice(0, MOST_CHARACTERS_PER_LINE)}${cut ? ` (cut, ${line.length} characters)` : ''}`;
 }
 
 function parseArgs(argv) {
@@ -437,7 +440,9 @@ async function claimedViolations(page) {
  */
 async function observedViolations(client) {
   const observed = [];
+  let handedOver = 0;
   client.on('Audits.issueAdded', ({ issue }) => {
+    handedOver += 1;
     const violation = issue.details.contentSecurityPolicyIssueDetails;
     if (!violation) return;
     const source = violation.sourceCodeLocation;
@@ -450,7 +455,7 @@ async function observedViolations(client) {
   });
   // Exception: Audits.enable hands over what the browser kept since the last navigation before it answers
   await bounded(client.send('Audits.enable'), timeoutMs);
-  return observed;
+  return handedOver < MOST_ISSUES_KEPT ? observed : [{ type: 'csp-unknown' }, ...observed];
 }
 
 function acceptsStatus(url, status) {
@@ -587,6 +592,9 @@ async function checkUrl(browser, url, report) {
         say('log', `  [CSP CDP] Blocked URI: ${res.blockedURI}`);
         say('log', `            Effective:   ${res.effectiveDirective}`);
         say('log', `            Source:      ${res.source}`);
+        break;
+      case 'csp-unknown':
+        say('log', `  [CSP CDP] The browser keeps only the last ${MOST_ISSUES_KEPT} issues of a page, earlier ones can be missing`);
         break;
       case 'csp-dom':
         say('log', `  [CSP DOM] Blocked URI: ${res.blockedURI}`);
